@@ -1,0 +1,73 @@
+name: Build WinUHidDriver (Release x64)
+
+# 只编 WinUHid 的 UMDF2 驱动，产出 WinUHidDriver.dll + .inf + .cat
+# 由 vhid_input 项目使用：https://github.com/cgutman/WinUHid (MIT)
+
+on:
+  workflow_dispatch:
+  push:
+    paths:
+      - ".github/workflows/build-driver.yml"
+
+jobs:
+  build:
+    runs-on: windows-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Add MSBuild to PATH
+        uses: microsoft/setup-msbuild@v2
+        with:
+          msbuild-architecture: x64
+
+      - name: Show WDK presence
+        shell: pwsh
+        run: |
+          $kits = "${env:ProgramFiles(x86)}\Windows Kits\10"
+          Write-Host "Kits root: $kits"
+          Get-ChildItem "$kits\Include" -ErrorAction SilentlyContinue | ForEach-Object { Write-Host "include: $($_.Name)" }
+          where.exe Inf2Cat.exe 2>$null
+          where.exe signtool.exe 2>$null
+
+      - name: Build driver project (Release x64)
+        shell: pwsh
+        run: |
+          msbuild "WinUHid.sln" `
+            /t:"WinUHid Driver" `
+            /p:Configuration=Release `
+            /p:Platform=x64 `
+            "/p:SolutionDir=$($env:GITHUB_WORKSPACE)\" `
+            /m /verbosity:minimal
+
+      - name: Generate catalog if missing
+        continue-on-error: true
+        shell: pwsh
+        run: |
+          $out = "build\Release\x64"
+          New-Item -ItemType Directory -Force -Path $out | Out-Null
+          if (-not (Test-Path "$out\WinUHidDriver.cat")) {
+            $inf2cat = Get-ChildItem "${env:ProgramFiles(x86)}\Windows Kits\10\bin" -Recurse -Filter Inf2Cat.exe -ErrorAction SilentlyContinue |
+              Where-Object { $_.FullName -match 'x86' } | Select-Object -First 1
+            if ($inf2cat) {
+              $inf = Get-ChildItem -Recurse -Filter WinUHidDriver.inf | Select-Object -First 1
+              Copy-Item $inf.FullName "$out\WinUHidDriver.inf" -Force
+              Copy-Item (Join-Path $inf.Directory "Public.h") $out -Force -ErrorAction SilentlyContinue
+              & $inf2cat.FullName "/driver:$out" "/os:10_X64,10_GE_X64"
+            }
+          }
+
+      - name: List output
+        shell: pwsh
+        run: |
+          Get-ChildItem "build\Release\x64" -Recurse -ErrorAction SilentlyContinue |
+            Select-Object FullName, Length | Format-Table -AutoSize
+
+      - name: Upload artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: WinUHidDriver-Release-x64
+          path: |
+            build/Release/x64/**
+          if-no-files-found: error
+          retention-days: 30
