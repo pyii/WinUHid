@@ -2,6 +2,9 @@ name: Build WinUHidDriver (Release x64)
 
 # 只编 WinUHid 的 UMDF2 驱动，产出 WinUHidDriver.dll + .inf (+ .cat)
 # 由 vhid_input 项目使用：https://github.com/cgutman/WinUHid (MIT)
+#
+# 注意：GitHub 的 windows runner 默认不带 WDK（wdf.h 缺失），
+# 所以这里先装 WDK VSIX 组件 + WDK 本体，再编译。
 
 on:
   workflow_dispatch:
@@ -12,6 +15,7 @@ on:
 jobs:
   build:
     runs-on: windows-latest
+    timeout-minutes: 60
     steps:
       - name: Checkout
         uses: actions/checkout@v4
@@ -21,31 +25,76 @@ jobs:
         with:
           msbuild-architecture: x64
 
-      # 纯诊断：永远不因为找不到工具而让 job 失败
+      # 1) 给 Visual Studio 加 "Windows Driver Kit" 组件（17.11+ 起 WDK VSIX 随 VS 分发）
+      - name: Add WDK VSIX component to VS
+        shell: pwsh
+        continue-on-error: true
+        run: |
+          $vswhere = "${env:ProgramFiles(x86)}\Microsoft Visual Studio\Installer\vswhere.exe"
+          $vsPath = & $vswhere -latest -products * -property installationPath
+          Write-Host "VS: $vsPath"
+          $setup = "${env:ProgramFiles(x86)}\Microsoft Visual Studio\Installer\setup.exe"
+          $args = @(
+            "modify",
+            "--installPath", "`"$vsPath`"",
+            "--add", "Microsoft.VisualStudio.Component.WDK",
+            "--quiet", "--norestart", "--nocache"
+          )
+          Write-Host "run: $setup $($args -join ' ')"
+          $p = Start-Process -FilePath $setup -ArgumentList $args -Wait -PassThru
+          Write-Host "vs setup exit: $($p.ExitCode)"
+          exit 0
+
+      # 2) 装 WDK 本体（headres / libs / Inf2Cat / stampinf）
+      - name: Install WDK
+        shell: pwsh
+        run: |
+          $kits = "${env:ProgramFiles(x86)}\Windows Kits\10"
+          if (Test-Path "$kits\Include\10.0.26100.0\um\wdf.h") {
+            Write-Host "WDK 已存在，跳过安装"
+            exit 0
+          }
+          $exe = Join-Path $env:RUNNER_TEMP "wdksetup.exe"
+          Invoke-WebRequest "https://go.microsoft.com/fwlink/p/?LinkId=2388152" -OutFile $exe
+          Write-Host "downloaded: $((Get-Item $exe).Length) bytes"
+          $p = Start-Process -FilePath $exe -ArgumentList "/q", "/features", "+" -Wait -PassThru
+          Write-Host "wdksetup exit: $($p.ExitCode)"
+          Get-ChildItem "$kits\Include" -ErrorAction SilentlyContinue | ForEach-Object { Write-Host "include: $($_.Name)" }
+          Write-Host "wdf.h(um) = $(Test-Path "$kits\Include\10.0.26100.0\um\wdf.h")"
+          if (-not (Test-Path "$kits\Include\10.0.26100.0\um\wdf.h")) {
+            $any = Get-ChildItem "$kits\Include" -Recurse -Filter wdf.h -ErrorAction SilentlyContinue | Select-Object -First 1
+            if (-not $any) { throw "WDK 安装后仍找不到 wdf.h" }
+          }
+          exit 0
+
       - name: Show toolchain
         shell: pwsh
         continue-on-error: true
         run: |
-          $ErrorActionPreference = 'Continue'
           $kits = "${env:ProgramFiles(x86)}\Windows Kits\10"
-          Write-Host "Kits root : $kits"
-          Write-Host "wdf.h(um) : $(Test-Path "$kits\Include\10.0.26100.0\um\wdf.h")"
           Write-Host "WDK props : $(Test-Path "$kits\build\WindowsDriver.Default.props")"
+          Write-Host "wdf.h     : $((Get-ChildItem "$kits\Include" -Recurse -Filter wdf.h -ErrorAction SilentlyContinue | Select-Object -First 1).FullName)"
           Write-Host "Inf2Cat   : $((Get-ChildItem "$kits\bin" -Recurse -Filter Inf2Cat.exe -ErrorAction SilentlyContinue | Select-Object -First 1).FullName)"
-          Write-Host "signtool  : $((Get-ChildItem "$kits\bin" -Recurse -Filter signtool.exe -ErrorAction SilentlyContinue | Select-Object -First 1).FullName)"
           Write-Host "VCTargets : $env:VCTargetsPath"
           exit 0
 
+      # 3) 编驱动；完整日志存盘，失败时把 error 行转成注记（公开可读）
       - name: Build driver (Release x64)
+        id: build
         shell: pwsh
         run: |
-          $ErrorActionPreference = 'Stop'
+          $log = "build-driver.log"
           msbuild "WinUHid Driver\WinUHid Driver.vcxproj" `
             /p:Configuration=Release `
             /p:Platform=x64 `
             "/p:SolutionDir=$($env:GITHUB_WORKSPACE)\" `
-            /m /verbosity:normal
-          if ($LASTEXITCODE -ne 0) { throw "msbuild failed with $LASTEXITCODE" }
+            /m /verbosity:normal 2>&1 | Tee-Object -FilePath $log
+          $code = $LASTEXITCODE
+          Write-Host "---- msbuild exit code: $code ----"
+          $interesting = Select-String -Path $log -Pattern ': error |error MSB|MSB8020|MSB4019|MSB4062' | Select-Object -First 8
+          foreach ($line in $interesting) { Write-Host "::error::$($line.Line.Trim())" }
+          if (-not $interesting) { Get-Content $log -Tail 20 | ForEach-Object { Write-Host "::error::$_" } }
+          exit $code
 
       - name: Generate catalog if missing
         shell: pwsh
@@ -59,9 +108,7 @@ jobs:
             if ($inf2cat) {
               Copy-Item "WinUHid Driver\WinUHidDriver.inf" "$out\WinUHidDriver.inf" -Force
               & $inf2cat.FullName "/driver:$out" "/os:10_X64,10_GE_X64"
-            } else {
-              Write-Host "Inf2Cat 不存在，跳过"
-            }
+            } else { Write-Host "Inf2Cat 不存在，跳过" }
           }
           exit 0
 
@@ -73,6 +120,15 @@ jobs:
             Select-Object @{n='path';e={$_.FullName.Replace("$env:GITHUB_WORKSPACE\","")}}, Length |
             Format-Table -AutoSize
           exit 0
+
+      - name: Upload build log
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: build-log
+          path: build-driver.log
+          if-no-files-found: ignore
+          retention-days: 7
 
       - name: Upload artifact
         uses: actions/upload-artifact@v4
