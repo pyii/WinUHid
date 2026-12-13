@@ -14,7 +14,9 @@ on:
 
 jobs:
   build:
-    runs-on: windows-latest
+    # 关键：不要用 windows-latest。它现在是 VS 18，而 WDK 26100 只集成到 VS 17，
+    # 结果是 WDK 装了但工具集没接进 VS，编译时连 /I 都没有。
+    runs-on: windows-2022
     timeout-minutes: 60
     steps:
       - name: Checkout
@@ -65,6 +67,9 @@ jobs:
             $any = Get-ChildItem "$kits\Include" -Recurse -Filter wdf.h -ErrorAction SilentlyContinue | Select-Object -First 1
             if (-not $any) { throw "WDK 安装后仍找不到 wdf.h" }
           }
+          # 工具集是否接进 VS，是这次能否编译的关键
+          $toolset = "$env:VCTargetsPath\Platforms\x64\PlatformToolsets\WindowsUserModeDriver10.0"
+          Write-Host "driver toolset: $toolset -> $(Test-Path $toolset)"
           exit 0
 
       - name: Show toolchain
@@ -72,10 +77,14 @@ jobs:
         continue-on-error: true
         run: |
           $kits = "${env:ProgramFiles(x86)}\Windows Kits\10"
-          Write-Host "WDK props : $(Test-Path "$kits\build\WindowsDriver.Default.props")"
-          Write-Host "wdf.h     : $((Get-ChildItem "$kits\Include" -Recurse -Filter wdf.h -ErrorAction SilentlyContinue | Select-Object -First 1).FullName)"
-          Write-Host "Inf2Cat   : $((Get-ChildItem "$kits\bin" -Recurse -Filter Inf2Cat.exe -ErrorAction SilentlyContinue | Select-Object -First 1).FullName)"
-          Write-Host "VCTargets : $env:VCTargetsPath"
+          Write-Host "--- Windows Kits\Include"
+          Get-ChildItem "$kits\Include" -ErrorAction SilentlyContinue | ForEach-Object { Write-Host "  $($_.Name)" }
+          Write-Host "wdf.h 位置:"
+          Get-ChildItem "$kits\Include" -Recurse -Filter wdf.h -ErrorAction SilentlyContinue |
+            Select-Object -First 3 | ForEach-Object { Write-Host "  $($_.FullName)" }
+          Write-Host "驱动工具集:"
+          Get-ChildItem "$env:VCTargetsPath\Platforms\x64\PlatformToolsets" -ErrorAction SilentlyContinue |
+            ForEach-Object { Write-Host "  $($_.Name)" }
           exit 0
 
       # 3) 编驱动；完整日志存盘，失败时把 error 行转成注记（公开可读）
